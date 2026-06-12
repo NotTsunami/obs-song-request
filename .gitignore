@@ -1,0 +1,7 @@
+.env
+.cache-twitch.json
+.cache-spotify.json
+__pycache__/
+*.pyc
+venv/
+.venv/
