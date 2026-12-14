@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Tuple
 
-from spotipy import Spotify, SpotifyException
+from spotipy import Spotify
 from spotipy.oauth2 import SpotifyOAuth
 from twitchAPI.eventsub.websocket import EventSubWebsocket
 from twitchAPI.object.eventsub import ChannelPointsCustomRewardRedemptionAddEvent
@@ -29,10 +29,11 @@ SPOTIFY_SCOPES = (
     "user-read-playback-state"
 )
 
-TRACK_URL_RE = re.compile(
-    r"^https?://open\.spotify\.com/(?:intl-[a-z-]+/)?track/([a-zA-Z0-9]{22})(?:\?.*)?$"
+# Matches an open.spotify.com track link or a spotify:track: URI anywhere in the
+# viewer's text, so "play this https://open.spotify.com/track/<id>?si=..." works.
+TRACK_RE = re.compile(
+    r"(?:open\.spotify\.com/(?:intl-[a-z-]+/)?track/|spotify:track:)([A-Za-z0-9]{22})(?![A-Za-z0-9])"
 )
-TRACK_URI_RE = re.compile(r"^spotify:track:([a-zA-Z0-9]{22})$")
 
 LogCallback = Callable[[str, str], None]
 
@@ -68,12 +69,8 @@ class SongBotConfig:
 
 
 def extract_track_id(text: str) -> Optional[str]:
-    text = text.strip()
-    for pattern in (TRACK_URL_RE, TRACK_URI_RE):
-        match = pattern.match(text)
-        if match:
-            return match.group(1)
-    return None
+    match = TRACK_RE.search(text)
+    return match.group(1) if match else None
 
 
 async def first(async_gen):
@@ -124,6 +121,13 @@ class SongBot:
             self.config.twitch_client_secret,
         )
 
+        async def on_refresh(token: str, refresh: str):
+            self.save_twitch_tokens(token, refresh)
+
+        # Must be set before set_user_authentication: it refreshes an expired
+        # cached token itself, and that refresh would otherwise not be saved.
+        twitch.user_auth_refresh_callback = on_refresh
+
         cached = self.load_twitch_tokens()
         if cached is not None:
             try:
@@ -140,16 +144,13 @@ class SongBot:
             await twitch.set_user_authentication(token, TWITCH_SCOPES, refresh)
             self.save_twitch_tokens(token, refresh)
 
-        async def on_refresh(token: str, refresh: str):
-            self.save_twitch_tokens(token, refresh)
-
-        twitch.user_auth_refresh_callback = on_refresh
         return twitch
 
     async def setup_spotify(self) -> None:
         self._log("info", "Authenticating with Spotify...")
         self.config.spotify_token_cache.parent.mkdir(parents=True, exist_ok=True)
         auth = SpotifyOAuth(
+
             client_id=self.config.spotify_client_id,
             client_secret=self.config.spotify_client_secret,
             redirect_uri=self.config.spotify_redirect_uri,
@@ -158,7 +159,8 @@ class SongBot:
             open_browser=True,
         )
         self.spotify = Spotify(auth_manager=auth)
-        me = self.spotify.current_user()
+        # spotipy is blocking (requests); keep it off the event loop.
+        me = await asyncio.to_thread(self.spotify.current_user)
         self._log("info", "Spotify connected as %s", me.get("display_name") or me["id"])
 
     async def setup_twitch(self) -> None:
@@ -222,9 +224,13 @@ class SongBot:
             await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
             return
 
+        # spotipy calls block, and this callback runs on the EventSub websocket's
+        # event loop, so run them in a worker thread. Catch Exception, not just
+        # SpotifyException: network errors (requests.ConnectionError, timeouts)
+        # would otherwise leave the redemption stuck unfulfilled.
         try:
-            track = self.spotify.track(track_id)
-        except SpotifyException as exc:
+            track = await asyncio.to_thread(self.spotify.track, track_id)
+        except Exception as exc:
             self._log("error", "Spotify track lookup failed (%s); refunding", exc)
             await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
             return
@@ -234,15 +240,17 @@ class SongBot:
         label = "%s - %s" % (track["name"], artists)
 
         try:
-            self.spotify.playlist_add_items(self.config.spotify_playlist_id, [uri])
-        except SpotifyException as exc:
+            await asyncio.to_thread(
+                self.spotify.playlist_add_items, self.config.spotify_playlist_id, [uri]
+            )
+        except Exception as exc:
             self._log("error", "Playlist add failed (%s); refunding", exc)
             await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
             return
 
         try:
-            self.spotify.add_to_queue(uri)
-        except SpotifyException as exc:
+            await asyncio.to_thread(self.spotify.add_to_queue, uri)
+        except Exception as exc:
             self._log("error", "Queue failed (%s); is Spotify playing on an active device?", exc)
             await self.set_status(data, CustomRewardRedemptionStatus.FULFILLED)
             self._log("info", "ADDED TO PLAYLIST (queue failed): %s [%s]", label, viewer)
@@ -270,7 +278,10 @@ class SongBot:
             except Exception:
                 pass
         if self.twitch:
-            await self.twitch.close()
+            try:
+                await self.twitch.close()
+            except Exception:
+                pass
 
     async def run_until_stopped(self, stop_event: threading.Event) -> None:
         self.config.validate(require_reward=True)

@@ -174,6 +174,9 @@ Before testing, start Spotify and play any track so Spotify has an active device
 - `https://open.spotify.com/intl-de/track/<id>`
 - `spotify:track:<id>`
 
+The link or URI may be surrounded by other text (e.g. `play this <link> pls`).
+`spotify.link/...` short links are not supported.
+
 ## Refund Cases
 
 The redemption is canceled/refunded when:

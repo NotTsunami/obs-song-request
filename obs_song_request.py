@@ -13,7 +13,7 @@ import logging
 import queue
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Dict, Optional
 
 try:
     import obspython as obs
@@ -30,6 +30,11 @@ from song_request_core import SongBot, SongBotConfig, create_reward, list_reward
 
 SERVICE_NAME = "obs-twitch-spotify-song-request"
 SCRIPT_VERSION = "1.0.0"
+# OBS calls script_update on every keystroke in a settings field, so the bot
+# waits this long before starting; a further change during the wait restarts
+# the countdown instead of launching a bot per keystroke.
+START_DELAY_SECONDS = 1.5
+SHUTDOWN_TIMEOUT_SECONDS = 5.0
 CREDENTIAL_KEYS = (
     "twitch_client_id",
     "twitch_client_secret",
@@ -40,8 +45,12 @@ CREDENTIAL_KEYS = (
 _runner = None
 _settings = None
 _frontend_callback_registered = False
-_log_timer_registered = False
-_log_queue = queue.SimpleQueue()
+_tick_timer_registered = False
+# Work posted from background threads, run on OBS's timer thread: script_log
+# and obs_data writes should not be called from our worker threads.
+_main_queue: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
+# keyring reads hit Windows Credential Manager; cache them for the session.
+_secret_cache: Dict[str, str] = {}
 
 
 def _script_dir() -> Path:
@@ -69,20 +78,27 @@ def _emit_obs_log(level: str, message: str) -> None:
     obs.script_log(obs_level, message)
 
 
-def _obs_log(level: str, message: str) -> None:
+def _run_on_main(action: Callable[[], None]) -> None:
     if obs is None:
-        _emit_obs_log(level, message)
+        action()
         return
-    _log_queue.put((level, message))
+    _main_queue.put(action)
 
 
-def _flush_log_queue() -> None:
-    while True:
+def _obs_log(level: str, message: str) -> None:
+    _run_on_main(lambda: _emit_obs_log(level, message))
+
+
+def _drain_main_queue() -> None:
+    while not _main_queue.empty():
         try:
-            level, message = _log_queue.get_nowait()
+            action = _main_queue.get_nowait()
         except queue.Empty:
             return
-        _emit_obs_log(level, message)
+        try:
+            action()
+        except Exception as exc:
+            _emit_obs_log("error", "Song request script error: %s" % exc)
 
 
 def _get_setting(name: str, default: str = "") -> str:
@@ -99,13 +115,17 @@ def _get_bool(name: str) -> bool:
 
 
 def _get_secret(name: str) -> str:
+    if name in _secret_cache:
+        return _secret_cache[name]
     if keyring is None:
         return ""
     try:
-        return keyring.get_password(SERVICE_NAME, name) or ""
+        value = keyring.get_password(SERVICE_NAME, name) or ""
     except Exception as exc:
         _obs_log("error", "Could not read %s from credential store: %s" % (name, exc))
         return ""
+    _secret_cache[name] = value
+    return value
 
 
 def _store_secret(name: str, value: str) -> None:
@@ -114,6 +134,7 @@ def _store_secret(name: str, value: str) -> None:
         return
     try:
         keyring.set_password(SERVICE_NAME, name, value)
+        _secret_cache[name] = value
         _obs_log("info", "Stored %s in the OS credential store." % name)
     except Exception as exc:
         _obs_log("error", "Could not store %s in credential store: %s" % (name, exc))
@@ -152,66 +173,84 @@ def _build_config() -> SongBotConfig:
     )
 
 
-def _build_config_without_reward() -> SongBotConfig:
-    config = _build_config()
-    config.twitch_reward_id = config.twitch_reward_id or "not-needed"
-    return config
-
-
 class ObsSongBotRunner:
+    """Owns the bot thread.
+
+    ensure() is called from OBS's UI and timer threads and never blocks: to stop
+    or restart it only signals the running bot, and the bot thread starts its
+    replacement (if one is still wanted) once it has shut down. This avoids the
+    race where a quick stop/start found the old thread still alive and did
+    nothing, leaving the bot off while it was enabled.
+    """
+
     def __init__(self) -> None:
-        self.thread: Optional[threading.Thread] = None
-        self.stop_event = threading.Event()
-        self.lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._config: Optional[SongBotConfig] = None  # config of current thread
+        self._desired: Optional[SongBotConfig] = None  # None means stopped
 
-    def is_running(self) -> bool:
-        return self.thread is not None and self.thread.is_alive()
+    def ensure(self, config: Optional[SongBotConfig]) -> None:
+        """Run the bot with config (restarting it if config changed), or stop it
+        when config is None."""
+        with self._lock:
+            self._desired = config
+            if self._thread is not None and self._thread.is_alive():
+                if config == self._config and not self._stop_event.is_set():
+                    return
+                if not self._stop_event.is_set():
+                    if config is None:
+                        _obs_log("info", "Stopping song request bot.")
+                    else:
+                        _obs_log("info", "Settings changed; restarting song request bot.")
+                    self._stop_event.set()
+                return
+            self._launch_locked()
 
-    def start(self) -> None:
-        with self.lock:
-            if self.is_running():
+    def shutdown(self, timeout: float = SHUTDOWN_TIMEOUT_SECONDS) -> None:
+        """Stop the bot and wait for it, so it is not torn down mid-request when
+        the script unloads or OBS exits."""
+        with self._lock:
+            self._desired = None
+            self._stop_event.set()
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def _launch_locked(self) -> None:
+        if self._desired is None:
+            return
+        self._config = self._desired
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(self._config, self._stop_event),
+            name="obs-song-request-bot",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self, config: SongBotConfig, stop_event: threading.Event) -> None:
+        try:
+            if stop_event.wait(START_DELAY_SECONDS):
                 return
             if keyring is None:
                 _obs_log("error", "Install the 'keyring' package in OBS Python before starting.")
                 return
-
-            try:
-                config = _build_config()
-                config.validate(require_reward=True)
-            except Exception as exc:
-                _obs_log("error", "Cannot start song request bot: %s" % exc)
-                return
-
-            self.stop_event.clear()
-            self.thread = threading.Thread(
-                target=self._run,
-                args=(config,),
-                name="obs-song-request-bot",
-                daemon=True,
-            )
-            self.thread.start()
             _obs_log("info", "Starting song request bot.")
-
-    def stop(self) -> None:
-        with self.lock:
-            if not self.is_running():
-                return
-            _obs_log("info", "Stopping song request bot.")
-            self.stop_event.set()
-
-    def restart(self) -> None:
-        self.stop()
-        timer = threading.Timer(1.0, self.start)
-        timer.daemon = True
-        timer.start()
-
-    def _run(self, config: SongBotConfig) -> None:
-        logger = logging.getLogger("obs-songbot")
-        bot = SongBot(config, logger=logger, log_callback=_obs_log)
-        try:
-            asyncio.run(bot.run_until_stopped(self.stop_event))
+            bot = SongBot(config, logger=logging.getLogger("obs-songbot"), log_callback=_obs_log)
+            asyncio.run(bot.run_until_stopped(stop_event))
         except Exception as exc:
             _obs_log("error", "Song request bot stopped with error: %s" % exc)
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    # Stopped on request: start the replacement, if any. A bot
+                    # that died on its own is retried on the next settings
+                    # change or stream start, not in a tight loop.
+                    if stop_event.is_set():
+                        self._launch_locked()
 
 
 def _should_run_now() -> bool:
@@ -224,27 +263,21 @@ def _should_run_now() -> bool:
     return bool(obs.obs_frontend_streaming_active())
 
 
-def _sync_runner_state(restart: bool = False) -> None:
-    global _runner
+def _sync_runner_state() -> None:
     if _runner is None:
-        _runner = ObsSongBotRunner()
-
-    if _should_run_now():
-        if restart and _runner.is_running():
-            _runner.restart()
-        else:
-            _runner.start()
-    else:
-        _runner.stop()
+        return
+    _runner.ensure(_build_config() if _should_run_now() else None)
 
 
 def _frontend_event(event) -> None:
     if obs is None:
         return
-    if event in (
+    if event == obs.OBS_FRONTEND_EVENT_EXIT:
+        if _runner is not None:
+            _runner.ensure(None)
+    elif event in (
         obs.OBS_FRONTEND_EVENT_STREAMING_STARTED,
         obs.OBS_FRONTEND_EVENT_STREAMING_STOPPED,
-        obs.OBS_FRONTEND_EVENT_EXIT,
     ):
         _sync_runner_state()
 
@@ -268,9 +301,11 @@ def script_defaults(settings):
 
 
 def _list_rewards_button(props, prop):
+    # Read settings here, on the OBS UI thread, not in the worker.
+    config = _build_config()
+
     def worker() -> None:
         try:
-            config = _build_config_without_reward()
             rewards = asyncio.run(list_rewards(config))
         except Exception as exc:
             _obs_log("error", "Could not list Twitch rewards: %s" % exc)
@@ -291,20 +326,34 @@ def _list_rewards_button(props, prop):
 
 
 def _create_reward_button(props, prop):
+    # Read settings here, on the OBS UI thread, not in the worker.
+    config = _build_config()
+    title = _get_setting("reward_title", "Song Request").strip() or "Song Request"
+    cost = int(obs.obs_data_get_int(_settings, "reward_cost"))
+
+    def apply_reward_id(reward_id: str) -> None:
+        if _settings is None:
+            return
+        obs.obs_data_set_string(_settings, "twitch_reward_id", reward_id)
+        _emit_obs_log(
+            "info",
+            "The OBS Twitch reward ID setting was updated "
+            "(reopen the Scripts window to see it).",
+        )
+        # A running bot is still listening on the old reward; restart it.
+        _sync_runner_state()
+
     def worker() -> None:
         try:
-            config = _build_config_without_reward()
-            title = _get_setting("reward_title", "Song Request").strip() or "Song Request"
-            cost = int(obs.obs_data_get_int(_settings, "reward_cost"))
             reward = asyncio.run(create_reward(config, title, cost))
-            obs.obs_data_set_string(_settings, "twitch_reward_id", reward.id)
-            _obs_log(
-                "info",
-                "Created Twitch reward %r. Reward ID: %s" % (reward.title, reward.id),
-            )
-            _obs_log("info", "The OBS Twitch reward ID setting was updated.")
         except Exception as exc:
             _obs_log("error", "Could not create Twitch reward: %s" % exc)
+            return
+        _obs_log(
+            "info",
+            "Created Twitch reward %r. Reward ID: %s" % (reward.title, reward.id),
+        )
+        _run_on_main(lambda: apply_reward_id(reward.id))
 
     threading.Thread(target=worker, name="obs-songbot-create-reward", daemon=True).start()
     return True
@@ -411,16 +460,16 @@ def script_update(settings):
 
 
 def script_load(settings):
-    global _settings, _runner, _frontend_callback_registered, _log_timer_registered
+    global _settings, _runner, _frontend_callback_registered, _tick_timer_registered
     _emit_obs_log("info", "Loaded obs_song_request.py version %s from %s" % (SCRIPT_VERSION, _script_dir()))
     _settings = settings
     _runner = ObsSongBotRunner()
     if obs is not None and not _frontend_callback_registered:
         obs.obs_frontend_add_event_callback(_frontend_event)
         _frontend_callback_registered = True
-    if obs is not None and not _log_timer_registered:
-        obs.timer_add(_flush_log_queue, 100)
-        _log_timer_registered = True
+    if obs is not None and not _tick_timer_registered:
+        obs.timer_add(_drain_main_queue, 100)
+        _tick_timer_registered = True
 
 
 def script_save(settings):
@@ -428,13 +477,15 @@ def script_save(settings):
 
 
 def script_unload():
-    global _runner, _frontend_callback_registered, _log_timer_registered
-    if _runner is not None:
-        _runner.stop()
-    _flush_log_queue()
-    if obs is not None and _log_timer_registered:
-        obs.timer_remove(_flush_log_queue)
-        _log_timer_registered = False
+    global _runner, _settings, _frontend_callback_registered, _tick_timer_registered
+    runner, _runner = _runner, None
+    if runner is not None:
+        runner.shutdown()
+    if obs is not None and _tick_timer_registered:
+        obs.timer_remove(_drain_main_queue)
+        _tick_timer_registered = False
     if obs is not None and _frontend_callback_registered:
         obs.obs_frontend_remove_event_callback(_frontend_event)
         _frontend_callback_registered = False
+    _drain_main_queue()
+    _settings = None
