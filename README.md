@@ -18,14 +18,13 @@ requirements.txt         # install into the same Python runtime OBS uses
 ## Requirements
 
 - OBS Studio with Python scripting enabled.
-- 64-bit Python 3.11 or 3.12 on Windows when using 64-bit OBS.
+- 64-bit Python 3.12 on Windows when using 64-bit OBS.
 - Spotify Premium. Spotify's queue endpoint rejects free accounts.
 - Twitch Affiliate or Partner. Channel Points rewards require this.
 - Spotify running with an active playback device before testing requests.
 
-OBS's scripting guide currently points to Python 3.6-3.12 support, but the
-Spotify/keyring package set used here requires newer Python than 3.6. Python
-3.11 or 3.12 is the safest target for OBS compatibility.
+Python 3.12 is the only supported version: it is the newest Python that OBS
+supports, and the pinned package versions are chosen for it.
 
 References:
 
@@ -36,7 +35,7 @@ References:
 
 ## 1. Configure OBS Python
 
-1. Install 64-bit Python 3.11 or 3.12.
+1. Install 64-bit Python 3.12.
 2. Open OBS.
 3. Go to **Tools -> Scripts -> Python Settings**.
 4. Point OBS at that Python install.
@@ -48,12 +47,6 @@ Use the exact Python executable that OBS is configured to use:
 
 ```powershell
 py -3.12 -m pip install -r requirements.txt
-```
-
-If OBS is configured for Python 3.11, use:
-
-```powershell
-py -3.11 -m pip install -r requirements.txt
 ```
 
 The required direct packages are:
