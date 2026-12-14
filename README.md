@@ -6,6 +6,15 @@ the track to your configured Spotify playlist and playback queue, and marks the
 redemption fulfilled or refunds it. OBS starts and stops the bot for you — no
 separate terminal window needed.
 
+It also supports a fixed-track **Shower** reward: it takes no viewer input and
+always queues [the same song][shower-track] for 500 Channel Points. Unlike song
+requests, the shower song is only queued — it is deliberately kept out of the
+request playlist so repeat redeems do not pile up in it.
+
+[shower-track]: https://open.spotify.com/track/3DmW6y7wTEYHJZlLo1r6XJ
+
+Both rewards are optional: configure either one, or both.
+
 ## Files
 
 ```text
@@ -100,11 +109,12 @@ http://127.0.0.1:8888/callback
 3. Click **+** and select `obs_song_request.py`.
 4. Fill in the non-secret settings:
    - Twitch broadcaster login
-   - Twitch reward ID, if you already have an app-owned reward
+   - Twitch reward ID, if you already have an app-owned song request reward
+   - Twitch Shower reward ID, if you already have an app-owned Shower reward
    - Spotify playlist ID
    - Spotify redirect URI
    - Token cache directory
-   - New reward title/cost, if you need OBS to create the reward
+   - New reward title/cost, if you need OBS to create a reward
 5. Paste each credential value into its matching "paste to store" field:
    - Twitch client ID
    - Twitch client secret
@@ -140,6 +150,10 @@ Use the OBS script controls:
 5. Watch the OBS script log. The script logs the created reward ID and writes it
    into the Twitch reward ID setting.
 
+To create the Shower reward, set **New Shower reward title** and **New Shower
+reward cost** (500 by default), then click **Create app-owned Shower reward**.
+The script writes the new ID into the Twitch Shower reward ID setting.
+
 You can also click **List Twitch rewards in OBS log** to inspect existing reward
 IDs.
 
@@ -147,7 +161,13 @@ The CLI helper still exists if you prefer running it from a terminal:
 
 ```powershell
 python song_request_bot.py --create-reward --title "Song Request" --cost 500
+python song_request_bot.py --create-shower-reward
 ```
+
+`--create-shower-reward` defaults to the title `Shower` and a cost of 500, and
+creates it with viewer input disabled; `--title` and `--cost` override those.
+Each command prints the environment variable to set — `TWITCH_REWARD_ID` for
+song requests, `TWITCH_SHOWER_REWARD_ID` for the Shower reward.
 
 For CLI use, provide values through your shell environment or a local `.env`.
 OBS use does not require a `.env` file.

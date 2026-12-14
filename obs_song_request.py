@@ -25,11 +25,19 @@ try:
 except ImportError:
     keyring = None
 
-from song_request_core import SongBot, SongBotConfig, create_reward, list_rewards
+from song_request_core import (
+    SHOWER_REWARD_COST,
+    SHOWER_REWARD_TITLE,
+    SongBot,
+    SongBotConfig,
+    create_reward,
+    create_shower_reward,
+    list_rewards,
+)
 
 
 SERVICE_NAME = "obs-twitch-spotify-song-request"
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "1.1.1"
 CREDENTIAL_KEYS = (
     "twitch_client_id",
     "twitch_client_secret",
@@ -140,6 +148,7 @@ def _build_config() -> SongBotConfig:
         twitch_client_secret=_get_secret("twitch_client_secret"),
         twitch_broadcaster_login=_get_setting("twitch_broadcaster_login"),
         twitch_reward_id=_get_setting("twitch_reward_id"),
+        twitch_shower_reward_id=_get_setting("twitch_shower_reward_id"),
         spotify_client_id=_get_secret("spotify_client_id"),
         spotify_client_secret=_get_secret("spotify_client_secret"),
         spotify_playlist_id=_get_setting("spotify_playlist_id"),
@@ -154,7 +163,8 @@ def _build_config() -> SongBotConfig:
 
 def _build_config_without_reward() -> SongBotConfig:
     config = _build_config()
-    config.twitch_reward_id = config.twitch_reward_id or "not-needed"
+    if not config.configured_rewards():
+        config.twitch_reward_id = "not-needed"
     return config
 
 
@@ -265,6 +275,8 @@ def script_defaults(settings):
     obs.obs_data_set_default_string(settings, "cache_dir", str(_script_dir()))
     obs.obs_data_set_default_string(settings, "reward_title", "Song Request")
     obs.obs_data_set_default_int(settings, "reward_cost", 500)
+    obs.obs_data_set_default_string(settings, "shower_reward_title", SHOWER_REWARD_TITLE)
+    obs.obs_data_set_default_int(settings, "shower_reward_cost", SHOWER_REWARD_COST)
 
 
 def _list_rewards_button(props, prop):
@@ -310,6 +322,29 @@ def _create_reward_button(props, prop):
     return True
 
 
+def _create_shower_reward_button(props, prop):
+    def worker() -> None:
+        try:
+            config = _build_config_without_reward()
+            title = (
+                _get_setting("shower_reward_title", SHOWER_REWARD_TITLE).strip()
+                or SHOWER_REWARD_TITLE
+            )
+            cost = int(obs.obs_data_get_int(_settings, "shower_reward_cost"))
+            reward = asyncio.run(create_shower_reward(config, title, cost))
+            obs.obs_data_set_string(_settings, "twitch_shower_reward_id", reward.id)
+            _obs_log(
+                "info",
+                "Created Twitch reward %r. Reward ID: %s" % (reward.title, reward.id),
+            )
+            _obs_log("info", "The OBS Shower reward ID setting was updated.")
+        except Exception as exc:
+            _obs_log("error", "Could not create Twitch %s reward: %s" % (SHOWER_REWARD_TITLE, exc))
+
+    threading.Thread(target=worker, name="obs-songbot-create-shower-reward", daemon=True).start()
+    return True
+
+
 def script_properties():
     props = obs.obs_properties_create()
 
@@ -326,6 +361,12 @@ def script_properties():
         props,
         "twitch_reward_id",
         "Twitch reward ID",
+        obs.OBS_TEXT_DEFAULT,
+    )
+    obs.obs_properties_add_text(
+        props,
+        "twitch_shower_reward_id",
+        "Twitch %s reward ID" % SHOWER_REWARD_TITLE,
         obs.OBS_TEXT_DEFAULT,
     )
     obs.obs_properties_add_text(
@@ -373,6 +414,26 @@ def script_properties():
         "create_reward",
         "Create app-owned Twitch reward",
         _create_reward_button,
+    )
+    obs.obs_properties_add_text(
+        props,
+        "shower_reward_title",
+        "New %s reward title" % SHOWER_REWARD_TITLE,
+        obs.OBS_TEXT_DEFAULT,
+    )
+    obs.obs_properties_add_int(
+        props,
+        "shower_reward_cost",
+        "New %s reward cost" % SHOWER_REWARD_TITLE,
+        1,
+        1000000,
+        1,
+    )
+    obs.obs_properties_add_button(
+        props,
+        "create_shower_reward",
+        "Create app-owned %s reward" % SHOWER_REWARD_TITLE,
+        _create_shower_reward_button,
     )
 
     obs.obs_properties_add_text(

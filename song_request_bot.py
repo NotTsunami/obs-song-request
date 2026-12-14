@@ -18,7 +18,15 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from song_request_core import SongBot, SongBotConfig, create_reward, list_rewards
+from song_request_core import (
+    SHOWER_REWARD_COST,
+    SHOWER_REWARD_TITLE,
+    SongBot,
+    SongBotConfig,
+    create_reward,
+    create_shower_reward,
+    list_rewards,
+)
 
 
 logging.basicConfig(
@@ -42,7 +50,8 @@ def config_from_env(require_reward: bool = True) -> SongBotConfig:
         twitch_client_id=env("TWITCH_CLIENT_ID"),
         twitch_client_secret=env("TWITCH_CLIENT_SECRET"),
         twitch_broadcaster_login=env("TWITCH_BROADCASTER_LOGIN"),
-        twitch_reward_id=env("TWITCH_REWARD_ID", required=require_reward),
+        twitch_reward_id=env("TWITCH_REWARD_ID", required=False),
+        twitch_shower_reward_id=env("TWITCH_SHOWER_REWARD_ID", required=False),
         spotify_client_id=env("SPOTIFY_CLIENT_ID"),
         spotify_client_secret=env("SPOTIFY_CLIENT_SECRET"),
         spotify_playlist_id=env("SPOTIFY_PLAYLIST_ID"),
@@ -86,9 +95,13 @@ async def print_rewards() -> None:
         print()
 
 
-async def create_and_print_reward(title: str, cost: int) -> None:
+async def create_and_print_reward(title: str, cost: int, shower: bool = False) -> None:
+    config = config_from_env(require_reward=False)
+    factory = create_shower_reward if shower else create_reward
+    env_name = "TWITCH_SHOWER_REWARD_ID" if shower else "TWITCH_REWARD_ID"
+
     try:
-        reward = await create_reward(config_from_env(require_reward=False), title, cost)
+        reward = await factory(config, title, cost)
     except Exception as exc:
         sys.exit(
             "Could not create reward: %s\n"
@@ -97,23 +110,41 @@ async def create_and_print_reward(title: str, cost: int) -> None:
         )
 
     print("\nCreated reward %r (cost %s)." % (reward.title, reward.cost))
-    print("Set this TWITCH_REWARD_ID in OBS or .env:\n")
-    print("  TWITCH_REWARD_ID=%s\n" % reward.id)
+    print("Set this %s in OBS or .env:\n" % env_name)
+    print("  %s=%s\n" % (env_name, reward.id))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Twitch song request bot for Spotify")
     parser.add_argument("--list-rewards", action="store_true")
     parser.add_argument("--create-reward", action="store_true")
-    parser.add_argument("--title", default="Song Request")
-    parser.add_argument("--cost", type=int, default=500)
+    parser.add_argument(
+        "--create-shower-reward",
+        action="store_true",
+        help="Create the fixed-track %r reward (no viewer input)." % SHOWER_REWARD_TITLE,
+    )
+    parser.add_argument("--title", default=None)
+    parser.add_argument("--cost", type=int, default=None)
     args = parser.parse_args()
 
     try:
         if args.list_rewards:
             asyncio.run(print_rewards())
         elif args.create_reward:
-            asyncio.run(create_and_print_reward(args.title, args.cost))
+            asyncio.run(
+                create_and_print_reward(
+                    args.title or "Song Request",
+                    args.cost if args.cost is not None else 500,
+                )
+            )
+        elif args.create_shower_reward:
+            asyncio.run(
+                create_and_print_reward(
+                    args.title or SHOWER_REWARD_TITLE,
+                    args.cost if args.cost is not None else SHOWER_REWARD_COST,
+                    shower=True,
+                )
+            )
         else:
             asyncio.run(run_cli_bot())
     except KeyboardInterrupt:

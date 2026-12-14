@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional, Tuple
 
 from spotipy import Spotify, SpotifyException
-from spotipy.oauth2 import SpotifyOAuth
+from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 from twitchAPI.eventsub.websocket import EventSubWebsocket
 from twitchAPI.object.eventsub import ChannelPointsCustomRewardRedemptionAddEvent
 from twitchAPI.oauth import UserAuthenticator
@@ -34,6 +34,16 @@ TRACK_URL_RE = re.compile(
 )
 TRACK_URI_RE = re.compile(r"^spotify:track:([a-zA-Z0-9]{22})$")
 
+# "Shower" is a fixed-track redeem: it takes no viewer input and always queues
+# the same song.
+SHOWER_REWARD_TITLE = "Shower"
+SHOWER_REWARD_COST = 500
+SHOWER_REWARD_PROMPT = "Queue the shower song."
+SHOWER_TRACK_URL = (
+    "https://open.spotify.com/track/3DmW6y7wTEYHJZlLo1r6XJ"
+    "?si=75bceba92337411d"
+)
+
 LogCallback = Callable[[str, str], None]
 
 
@@ -46,6 +56,7 @@ class SongBotConfig:
     spotify_client_id: str
     spotify_client_secret: str
     spotify_playlist_id: str
+    twitch_shower_reward_id: str = ""
     spotify_redirect_uri: str = "http://127.0.0.1:8888/callback"
     twitch_token_cache: Path = Path(".cache-twitch.json")
     spotify_token_cache: Path = Path(".cache-spotify.json")
@@ -59,12 +70,24 @@ class SongBotConfig:
             "SPOTIFY_CLIENT_SECRET": self.spotify_client_secret,
             "SPOTIFY_PLAYLIST_ID": self.spotify_playlist_id,
         }
-        if require_reward:
-            required["TWITCH_REWARD_ID"] = self.twitch_reward_id
-
         missing = [name for name, value in required.items() if not value.strip()]
         if missing:
             raise RuntimeError("Missing required setting(s): " + ", ".join(missing))
+
+        if require_reward and not self.configured_rewards():
+            raise RuntimeError(
+                "Missing required setting(s): TWITCH_REWARD_ID and/or "
+                "TWITCH_SHOWER_REWARD_ID (at least one reward must be set)"
+            )
+
+    def configured_rewards(self) -> dict:
+        """Map of reward id -> human label, for every reward that is set."""
+        rewards = {}
+        if self.twitch_reward_id.strip():
+            rewards[self.twitch_reward_id.strip()] = "song request"
+        if self.twitch_shower_reward_id.strip():
+            rewards[self.twitch_shower_reward_id.strip()] = SHOWER_REWARD_TITLE
+        return rewards
 
 
 def extract_track_id(text: str) -> Optional[str]:
@@ -74,6 +97,9 @@ def extract_track_id(text: str) -> Optional[str]:
         if match:
             return match.group(1)
     return None
+
+
+SHOWER_TRACK_ID = extract_track_id(SHOWER_TRACK_URL)
 
 
 async def first(async_gen):
@@ -158,7 +184,21 @@ class SongBot:
             open_browser=True,
         )
         self.spotify = Spotify(auth_manager=auth)
-        me = self.spotify.current_user()
+        try:
+            me = self.spotify.current_user()
+        except SpotifyOauthError as exc:
+            if getattr(exc, "error", None) != "invalid_grant":
+                raise
+            # The cached refresh token was revoked or expired. spotipy does not
+            # fall back to a fresh login on its own, so drop the cache and
+            # reauthorize through the browser.
+            self._log(
+                "warning",
+                "Cached Spotify token rejected (%s); re-authenticating",
+                getattr(exc, "error_description", None) or exc,
+            )
+            self.config.spotify_token_cache.unlink(missing_ok=True)
+            me = self.spotify.current_user()
         self._log("info", "Spotify connected as %s", me.get("display_name") or me["id"])
 
     async def setup_twitch(self) -> None:
@@ -177,12 +217,31 @@ class SongBot:
 
         self.eventsub = EventSubWebsocket(self.twitch)
         self.eventsub.start()
-        await self.eventsub.listen_channel_points_custom_reward_redemption_add(
-            broadcaster_user_id=self.broadcaster_id,
-            callback=self.on_redemption,
-            reward_id=self.config.twitch_reward_id,
-        )
-        self._log("info", "Listening for redemptions on reward %s", self.config.twitch_reward_id)
+
+        if self.config.twitch_reward_id.strip():
+            await self.eventsub.listen_channel_points_custom_reward_redemption_add(
+                broadcaster_user_id=self.broadcaster_id,
+                callback=self.on_redemption,
+                reward_id=self.config.twitch_reward_id.strip(),
+            )
+            self._log(
+                "info",
+                "Listening for song requests on reward %s",
+                self.config.twitch_reward_id.strip(),
+            )
+
+        if self.config.twitch_shower_reward_id.strip():
+            await self.eventsub.listen_channel_points_custom_reward_redemption_add(
+                broadcaster_user_id=self.broadcaster_id,
+                callback=self.on_shower_redemption,
+                reward_id=self.config.twitch_shower_reward_id.strip(),
+            )
+            self._log(
+                "info",
+                "Listening for %s redeems on reward %s",
+                SHOWER_REWARD_TITLE,
+                self.config.twitch_shower_reward_id.strip(),
+            )
 
     async def verify_reward_manageable(self) -> None:
         try:
@@ -195,17 +254,30 @@ class SongBot:
             return
 
         items = getattr(rewards, "data", rewards)
-        if self.config.twitch_reward_id in {reward.id for reward in items}:
-            self._log(
-                "info",
-                "Reward %s is app-manageable; status updates will work.",
-                self.config.twitch_reward_id,
-            )
-            return
+        manageable = {reward.id for reward in items}
 
-        self._log("warning", "Reward %s is NOT manageable by this app's Client ID.", self.config.twitch_reward_id)
-        self._log("warning", "Songs may queue, but redemptions cannot be marked fulfilled/canceled.")
-        self._log("warning", "Fix: run python song_request_bot.py --create-reward and update TWITCH_REWARD_ID.")
+        for reward_id, label in self.config.configured_rewards().items():
+            if reward_id in manageable:
+                self._log(
+                    "info",
+                    "Reward %s (%s) is app-manageable; status updates will work.",
+                    reward_id,
+                    label,
+                )
+                continue
+
+            self._log(
+                "warning",
+                "Reward %s (%s) is NOT manageable by this app's Client ID.",
+                reward_id,
+                label,
+            )
+            self._log("warning", "Songs may queue, but redemptions cannot be marked fulfilled/canceled.")
+            self._log(
+                "warning",
+                "Fix: run python song_request_bot.py %s and update the reward ID.",
+                "--create-shower-reward" if label == SHOWER_REWARD_TITLE else "--create-reward",
+            )
 
     async def on_redemption(
         self,
@@ -222,8 +294,42 @@ class SongBot:
             await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
             return
 
+        await self.queue_track(data, track_id, viewer)
+
+    async def on_shower_redemption(
+        self,
+        event: ChannelPointsCustomRewardRedemptionAddEvent,
+    ) -> None:
+        data = event.event
+        viewer = data.user_name
+        self._log("info", "%s redeemed by %s", SHOWER_REWARD_TITLE, viewer)
+
+        if SHOWER_TRACK_ID is None:
+            self._log("error", "Shower track URL is not a valid Spotify track link; refunding")
+            await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
+            return
+
+        # The shower song is queued on demand only; it is deliberately kept out
+        # of the request playlist so repeat redeems do not pile up in it.
+        await self.queue_track(data, SHOWER_TRACK_ID, viewer, add_to_playlist=False)
+
+    async def queue_track(
+        self,
+        data,
+        track_id: str,
+        viewer: str,
+        add_to_playlist: bool = True,
+    ) -> None:
         try:
             track = self.spotify.track(track_id)
+        except SpotifyOauthError as exc:
+            self._log(
+                "error",
+                "Spotify authorization failed (%s); refunding. Restart the bot to reauthorize.",
+                getattr(exc, "error_description", None) or exc,
+            )
+            await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
+            return
         except SpotifyException as exc:
             self._log("error", "Spotify track lookup failed (%s); refunding", exc)
             await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
@@ -233,19 +339,23 @@ class SongBot:
         artists = ", ".join(artist["name"] for artist in track["artists"])
         label = "%s - %s" % (track["name"], artists)
 
-        try:
-            self.spotify.playlist_add_items(self.config.spotify_playlist_id, [uri])
-        except SpotifyException as exc:
-            self._log("error", "Playlist add failed (%s); refunding", exc)
-            await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
-            return
+        if add_to_playlist:
+            try:
+                self.spotify.playlist_add_items(self.config.spotify_playlist_id, [uri])
+            except SpotifyException as exc:
+                self._log("error", "Playlist add failed (%s); refunding", exc)
+                await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
+                return
 
         try:
             self.spotify.add_to_queue(uri)
         except SpotifyException as exc:
             self._log("error", "Queue failed (%s); is Spotify playing on an active device?", exc)
-            await self.set_status(data, CustomRewardRedemptionStatus.FULFILLED)
-            self._log("info", "ADDED TO PLAYLIST (queue failed): %s [%s]", label, viewer)
+            if add_to_playlist:
+                await self.set_status(data, CustomRewardRedemptionStatus.FULFILLED)
+                self._log("info", "ADDED TO PLAYLIST (queue failed): %s [%s]", label, viewer)
+            else:
+                await self.set_status(data, CustomRewardRedemptionStatus.CANCELED)
             return
 
         await self.set_status(data, CustomRewardRedemptionStatus.FULFILLED)
@@ -298,7 +408,13 @@ async def list_rewards(config: SongBotConfig) -> Iterable:
         await twitch.close()
 
 
-async def create_reward(config: SongBotConfig, title: str, cost: int):
+async def create_reward(
+    config: SongBotConfig,
+    title: str,
+    cost: int,
+    prompt: str = "Paste a Spotify track link to add it to the queue.",
+    is_user_input_required: bool = True,
+):
     config.validate(require_reward=False)
     bot = SongBot(config)
     twitch = await bot.authenticate_twitch()
@@ -310,9 +426,24 @@ async def create_reward(config: SongBotConfig, title: str, cost: int):
             broadcaster_id=user.id,
             title=title,
             cost=cost,
-            prompt="Paste a Spotify track link to add it to the queue.",
-            is_user_input_required=True,
+            prompt=prompt,
+            is_user_input_required=is_user_input_required,
             is_enabled=True,
         )
     finally:
         await twitch.close()
+
+
+async def create_shower_reward(
+    config: SongBotConfig,
+    title: str = SHOWER_REWARD_TITLE,
+    cost: int = SHOWER_REWARD_COST,
+):
+    """Create the fixed-track Shower reward, which takes no viewer input."""
+    return await create_reward(
+        config,
+        title=title,
+        cost=cost,
+        prompt=SHOWER_REWARD_PROMPT,
+        is_user_input_required=False,
+    )
