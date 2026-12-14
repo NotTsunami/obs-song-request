@@ -18,7 +18,14 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from song_request_core import SongBot, SongBotConfig, create_reward, list_rewards
+from song_request_core import (
+    SongBot,
+    SongBotConfig,
+    create_reward,
+    forget_spotify_tokens,
+    forget_twitch_tokens,
+    list_rewards,
+)
 
 
 logging.basicConfig(
@@ -50,8 +57,8 @@ def config_from_env(require_reward: bool = True) -> SongBotConfig:
             "SPOTIFY_REDIRECT_URI",
             "http://127.0.0.1:8888/callback",
         ).strip(),
-        twitch_token_cache=Path(".cache-twitch.json"),
-        spotify_token_cache=Path(".cache-spotify.json"),
+        legacy_twitch_token_cache=Path(".cache-twitch.json"),
+        legacy_spotify_token_cache=Path(".cache-spotify.json"),
     )
     config.validate(require_reward=require_reward)
     return config
@@ -107,10 +114,20 @@ def main() -> None:
     parser.add_argument("--create-reward", action="store_true")
     parser.add_argument("--title", default="Song Request")
     parser.add_argument("--cost", type=int, default=500)
+    parser.add_argument(
+        "--forget",
+        choices=("twitch", "spotify"),
+        help="delete the saved Twitch or Spotify sign-in from the OS credential store",
+    )
     args = parser.parse_args()
 
     try:
-        if args.list_rewards:
+        if args.forget:
+            forget = forget_twitch_tokens if args.forget == "twitch" else forget_spotify_tokens
+            name = args.forget.capitalize()
+            removed = forget(config_from_env(require_reward=False))
+            print("Saved %s sign-in removed." % name if removed else "No saved %s sign-in found." % name)
+        elif args.list_rewards:
             asyncio.run(print_rewards())
         elif args.create_reward:
             asyncio.run(create_and_print_reward(args.title, args.cost))

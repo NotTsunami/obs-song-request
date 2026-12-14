@@ -96,7 +96,6 @@ http://127.0.0.1:8888/callback
    - Twitch reward ID, if you already have an app-owned reward
    - Spotify playlist ID
    - Spotify redirect URI
-   - Token cache directory
    - New reward title/cost, if you need OBS to create the reward
 5. Paste each credential value into its matching "paste to store" field:
    - Twitch client ID
@@ -108,14 +107,14 @@ http://127.0.0.1:8888/callback
 The script immediately stores those credential values through `keyring` and
 clears the OBS fields. That keeps secrets out of OBS scene/config JSON.
 
-Token cache files are still written locally:
+Twitch and Spotify sign-in (OAuth) tokens are stored the same way, in the OS
+credential store (Windows Credential Manager), not in files. If an older version
+left `.cache-twitch.json` or `.cache-spotify.json` behind, the script moves
+those tokens into the credential store on the next start and deletes the files.
 
-```text
-.cache-twitch.json
-.cache-spotify.json
-```
-
-These OAuth token cache files should not be committed or shown on stream.
+To sign in with a different account, or to redo a sign-in, click **Forget
+Twitch sign-in** or **Forget Spotify sign-in**, then restart the bot. From the
+CLI: `python song_request_bot.py --forget twitch` (or `spotify`).
 
 ## 6. Create an App-Owned Twitch Reward
 
@@ -163,7 +162,8 @@ In the OBS script settings:
   while OBS is streaming.
 
 On the first run, browsers may open for Twitch and Spotify OAuth approval. After
-that, the cached OAuth tokens are reused.
+that, the saved OAuth tokens are reused. A sign-in left open in the browser gives
+up after 5 minutes, and disabling the bot (or stopping the stream) cancels it.
 
 While running, the bot re-validates its Twitch token every hour, as Twitch
 requires.
@@ -197,16 +197,16 @@ because the song was still saved to the playlist.
 |---|---|
 | OBS says `No module named spotipy`, `twitchAPI`, or `keyring` | Install packages with the same Python executable configured in OBS Python Settings. |
 | Bot will not start because credentials are missing | Paste the credential values into the OBS "paste to store" fields again and apply settings. |
-| Browser auth opens every time | Check that the token cache directory is writable and stable. |
+| Browser auth opens every time | Check the OBS script log for a credential store error. |
 | Spotify queue fails with no active device | Open Spotify and start playback before testing. |
 | Redemptions queue songs but are not fulfilled/refunded | Recreate the reward with `python song_request_bot.py --create-reward` and update the OBS reward ID. |
-| Spotify reports insufficient scope | Delete `.cache-spotify.json` and reauthorize. |
-| Twitch cached token is invalid | Delete `.cache-twitch.json` and reauthorize. |
+| Spotify reports insufficient scope | Click **Forget Spotify sign-in** and restart the bot. |
+| Twitch authorization is no longer valid | Restart the bot to sign in again, or click **Forget Twitch sign-in** first to switch accounts. |
 
 ## Security Notes
 
 - Do not put secrets in browser-source URLs, text sources, scene names, or logs.
 - OBS settings are stored in local config files, so this script does not persist
   credential fields in OBS settings.
-- Twitch/Spotify client credentials are stored with `keyring`.
-- OAuth token cache files remain sensitive. Keep `.cache-*` ignored by git.
+- Twitch/Spotify client credentials and OAuth tokens are stored with `keyring`.
+- Keep `.env` (CLI use) ignored by git.

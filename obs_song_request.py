@@ -25,10 +25,18 @@ try:
 except ImportError:
     keyring = None
 
-from song_request_core import SongBot, SongBotConfig, create_reward, list_rewards
+from song_request_core import (
+    KEYRING_SERVICE,
+    SongBot,
+    SongBotConfig,
+    create_reward,
+    forget_spotify_tokens,
+    forget_twitch_tokens,
+    list_rewards,
+)
 
 
-SERVICE_NAME = "obs-twitch-spotify-song-request"
+SERVICE_NAME = KEYRING_SERVICE
 SCRIPT_VERSION = "1.0.0"
 # OBS calls script_update on every keystroke in a settings field, so the bot
 # waits this long before starting; a further change during the wait restarts
@@ -57,7 +65,9 @@ def _script_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-def _cache_dir() -> Path:
+def _legacy_cache_dir() -> Path:
+    # Older versions wrote plain-text token files here (the old "Token cache
+    # directory" setting). Only read to migrate them into the credential store.
     path = _get_setting("cache_dir").strip()
     if path:
         return Path(path).expanduser()
@@ -155,7 +165,7 @@ def _capture_and_clear_secrets(settings) -> None:
 
 
 def _build_config() -> SongBotConfig:
-    cache = _cache_dir()
+    cache = _legacy_cache_dir()
     return SongBotConfig(
         twitch_client_id=_get_secret("twitch_client_id"),
         twitch_client_secret=_get_secret("twitch_client_secret"),
@@ -168,8 +178,8 @@ def _build_config() -> SongBotConfig:
             "spotify_redirect_uri",
             "http://127.0.0.1:8888/callback",
         ),
-        twitch_token_cache=cache / ".cache-twitch.json",
-        spotify_token_cache=cache / ".cache-spotify.json",
+        legacy_twitch_token_cache=cache / ".cache-twitch.json",
+        legacy_spotify_token_cache=cache / ".cache-spotify.json",
     )
 
 
@@ -359,6 +369,31 @@ def _create_reward_button(props, prop):
     return True
 
 
+def _forget_sign_in(name: str, client_id: str, forget) -> None:
+    if not client_id:
+        _obs_log("error", "Store the %s client ID first; saved sign-ins are kept per client ID." % name)
+        return
+    try:
+        removed = forget(_build_config())
+    except Exception as exc:
+        _obs_log("error", "Could not remove saved %s sign-in: %s" % (name, exc))
+        return
+    if removed:
+        _obs_log("info", "Saved %s sign-in removed. The next start opens the browser to sign in." % name)
+    else:
+        _obs_log("info", "No saved %s sign-in found." % name)
+
+
+def _forget_twitch_button(props, prop):
+    _forget_sign_in("Twitch", _get_secret("twitch_client_id"), forget_twitch_tokens)
+    return False
+
+
+def _forget_spotify_button(props, prop):
+    _forget_sign_in("Spotify", _get_secret("spotify_client_id"), forget_spotify_tokens)
+    return False
+
+
 def script_properties():
     props = obs.obs_properties_create()
 
@@ -389,14 +424,6 @@ def script_properties():
         "Spotify redirect URI",
         obs.OBS_TEXT_DEFAULT,
     )
-    obs.obs_properties_add_path(
-        props,
-        "cache_dir",
-        "Token cache directory",
-        obs.OBS_PATH_DIRECTORY,
-        "",
-        None,
-    )
     obs.obs_properties_add_text(
         props,
         "reward_title",
@@ -422,6 +449,18 @@ def script_properties():
         "create_reward",
         "Create app-owned Twitch reward",
         _create_reward_button,
+    )
+    obs.obs_properties_add_button(
+        props,
+        "forget_twitch",
+        "Forget Twitch sign-in",
+        _forget_twitch_button,
+    )
+    obs.obs_properties_add_button(
+        props,
+        "forget_spotify",
+        "Forget Spotify sign-in",
+        _forget_spotify_button,
     )
 
     obs.obs_properties_add_text(
