@@ -165,6 +165,9 @@ In the OBS script settings:
 On the first run, browsers may open for Twitch and Spotify OAuth approval. After
 that, the cached OAuth tokens are reused.
 
+While running, the bot re-validates its Twitch token every hour, as Twitch
+requires.
+
 Before testing, start Spotify and play any track so Spotify has an active device.
 
 ## Accepted Request Formats

@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Tuple
@@ -15,7 +16,12 @@ from twitchAPI.eventsub.websocket import EventSubWebsocket
 from twitchAPI.object.eventsub import ChannelPointsCustomRewardRedemptionAddEvent
 from twitchAPI.oauth import UserAuthenticator
 from twitchAPI.twitch import Twitch
-from twitchAPI.type import AuthScope, CustomRewardRedemptionStatus
+from twitchAPI.type import (
+    AuthScope,
+    CustomRewardRedemptionStatus,
+    InvalidRefreshTokenException,
+    UnauthorizedException,
+)
 
 
 TWITCH_SCOPES = [
@@ -34,6 +40,12 @@ SPOTIFY_SCOPES = (
 TRACK_RE = re.compile(
     r"(?:open\.spotify\.com/(?:intl-[a-z-]+/)?track/|spotify:track:)([A-Za-z0-9]{22})(?![A-Za-z0-9])"
 )
+
+# Twitch requires apps holding an OAuth session to call /validate on startup and
+# hourly: https://dev.twitch.tv/docs/authentication/validate-tokens/
+# twitchAPI validates in set_user_authentication (startup) but never again.
+TWITCH_VALIDATE_INTERVAL_SECONDS = 3600
+TWITCH_VALIDATE_RETRY_SECONDS = 60
 
 LogCallback = Callable[[str, str], None]
 
@@ -283,14 +295,38 @@ class SongBot:
             except Exception:
                 pass
 
+    async def validate_twitch_token(self) -> bool:
+        """Hourly /validate call required by Twitch. Refreshes the token if it is
+        no longer valid (the refresh callback saves it). Returns False on a
+        transient failure so the caller retries sooner; raises if the user's
+        authorization is gone (e.g. revoked at twitch.tv/settings/connections)."""
+        try:
+            await self.twitch.get_refreshed_user_auth_token()
+        except (InvalidRefreshTokenException, UnauthorizedException) as exc:
+            raise RuntimeError(
+                "Twitch authorization is no longer valid (%s). Delete the Twitch "
+                "token cache and restart the bot to sign in again." % exc
+            ) from exc
+        except Exception as exc:
+            self._log("warning", "Twitch token validation failed (%s); will retry", exc)
+            return False
+        self._log("debug", "Twitch token validated")
+        return True
+
     async def run_until_stopped(self, stop_event: threading.Event) -> None:
         self.config.validate(require_reward=True)
         try:
             await self.setup_spotify()
-            await self.setup_twitch()
+            await self.setup_twitch()  # validates the Twitch token on startup
             self._log("info", "Song request bot is running.")
+            next_validate = time.monotonic() + TWITCH_VALIDATE_INTERVAL_SECONDS
             while not stop_event.is_set():
                 await asyncio.sleep(0.5)
+                if time.monotonic() >= next_validate:
+                    ok = await self.validate_twitch_token()
+                    next_validate = time.monotonic() + (
+                        TWITCH_VALIDATE_INTERVAL_SECONDS if ok else TWITCH_VALIDATE_RETRY_SECONDS
+                    )
         finally:
             await self.shutdown()
 
