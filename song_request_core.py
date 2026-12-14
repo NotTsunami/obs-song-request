@@ -71,20 +71,21 @@ class SongBotConfig:
     # Twitch/Spotify sign-in tokens live in the OS credential store. These are
     # only the old plain-text cache locations, read once to migrate them into
     # the credential store and then deleted.
-    legacy_twitch_token_cache: Optional[Path] = Path(".cache-twitch.json")
-    legacy_spotify_token_cache: Optional[Path] = Path(".cache-spotify.json")
+    legacy_twitch_token_cache: Optional[Path] = None
+    legacy_spotify_token_cache: Optional[Path] = None
 
     def validate(self, require_reward: bool = True) -> None:
+        # Names match the OBS script's setting labels.
         required = {
-            "TWITCH_CLIENT_ID": self.twitch_client_id,
-            "TWITCH_CLIENT_SECRET": self.twitch_client_secret,
-            "TWITCH_BROADCASTER_LOGIN": self.twitch_broadcaster_login,
-            "SPOTIFY_CLIENT_ID": self.spotify_client_id,
-            "SPOTIFY_CLIENT_SECRET": self.spotify_client_secret,
-            "SPOTIFY_PLAYLIST_ID": self.spotify_playlist_id,
+            "Twitch client ID": self.twitch_client_id,
+            "Twitch client secret": self.twitch_client_secret,
+            "Twitch broadcaster login": self.twitch_broadcaster_login,
+            "Spotify client ID": self.spotify_client_id,
+            "Spotify client secret": self.spotify_client_secret,
+            "Spotify playlist ID": self.spotify_playlist_id,
         }
         if require_reward:
-            required["TWITCH_REWARD_ID"] = self.twitch_reward_id
+            required["Twitch reward ID"] = self.twitch_reward_id
 
         missing = [name for name, value in required.items() if not value.strip()]
         if missing:
@@ -426,7 +427,7 @@ class SongBot:
 
         self._log("warning", "Reward %s is NOT manageable by this app's Client ID.", self.config.twitch_reward_id)
         self._log("warning", "Songs may queue, but redemptions cannot be marked fulfilled/canceled.")
-        self._log("warning", "Fix: run python song_request_bot.py --create-reward and update TWITCH_REWARD_ID.")
+        self._log("warning", "Fix: click 'Create app-owned Twitch reward' in the OBS script settings.")
 
     async def on_redemption(
         self,

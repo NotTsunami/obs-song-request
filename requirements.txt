@@ -1,9 +1,8 @@
-# Direct dependencies for the OBS Python script and optional CLI runner.
+# Direct dependencies for the OBS Python script.
 #
 # Supported runtime: 64-bit Python 3.12 (the newest Python OBS supports),
 # with 64-bit OBS on Windows. Pins are the latest releases supporting 3.12.
 
-python-dotenv==1.2.4
 spotipy==2.26.0
 twitchAPI==4.6.1
 keyring==25.7.0

@@ -11,7 +11,6 @@ separate terminal window needed.
 ```text
 obs_song_request.py      # load this in OBS: Tools -> Scripts
 song_request_core.py     # shared Twitch/Spotify logic
-song_request_bot.py      # optional CLI helper for reward creation/listing
 requirements.txt         # install into the same Python runtime OBS uses
 ```
 
@@ -53,7 +52,6 @@ The required direct packages are:
 
 - `spotipy`
 - `twitchAPI`
-- `python-dotenv`
 - `keyring`
 
 `keyring` stores Twitch/Spotify application credentials in the OS credential
@@ -113,8 +111,7 @@ left `.cache-twitch.json` or `.cache-spotify.json` behind, the script moves
 those tokens into the credential store on the next start and deletes the files.
 
 To sign in with a different account, or to redo a sign-in, click **Forget
-Twitch sign-in** or **Forget Spotify sign-in**, then restart the bot. From the
-CLI: `python song_request_bot.py --forget twitch` (or `spotify`).
+Twitch sign-in** or **Forget Spotify sign-in**, then restart the bot.
 
 ## 6. Create an App-Owned Twitch Reward
 
@@ -135,23 +132,8 @@ Use the OBS script controls:
 You can also click **List Twitch rewards in OBS log** to inspect existing reward
 IDs.
 
-The CLI helper still exists if you prefer running it from a terminal:
-
-```powershell
-python song_request_bot.py --create-reward --title "Song Request" --cost 500
-```
-
-For CLI use, provide values through your shell environment or a local `.env`.
-OBS use does not require a `.env` file.
-
 You can still edit the reward's icon, color, cooldowns, and appearance in the
 Twitch dashboard after creation. Do not delete and recreate it manually.
-
-To list existing rewards:
-
-```powershell
-python song_request_bot.py --list-rewards
-```
 
 ## 7. Running
 
@@ -199,7 +181,7 @@ because the song was still saved to the playlist.
 | Bot will not start because credentials are missing | Paste the credential values into the OBS "paste to store" fields again and apply settings. |
 | Browser auth opens every time | Check the OBS script log for a credential store error. |
 | Spotify queue fails with no active device | Open Spotify and start playback before testing. |
-| Redemptions queue songs but are not fulfilled/refunded | Recreate the reward with `python song_request_bot.py --create-reward` and update the OBS reward ID. |
+| Redemptions queue songs but are not fulfilled/refunded | Click **Create app-owned Twitch reward** in the OBS script settings; it updates the reward ID for you. |
 | Spotify reports insufficient scope | Click **Forget Spotify sign-in** and restart the bot. |
 | Twitch authorization is no longer valid | Restart the bot to sign in again, or click **Forget Twitch sign-in** first to switch accounts. |
 
@@ -209,4 +191,3 @@ because the song was still saved to the playlist.
 - OBS settings are stored in local config files, so this script does not persist
   credential fields in OBS settings.
 - Twitch/Spotify client credentials and OAuth tokens are stored with `keyring`.
-- Keep `.env` (CLI use) ignored by git.
