@@ -1,4 +1,4 @@
-# Twitch -> Spotify Song Requests for OBS
+# obs-song-request
 
 An OBS Python script that turns Twitch Channel Points into Spotify song
 requests. Viewers redeem a reward and paste a Spotify track URL; the bot adds
