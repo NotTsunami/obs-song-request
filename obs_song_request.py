@@ -37,7 +37,7 @@ from song_request_core import (
 
 
 SERVICE_NAME = KEYRING_SERVICE
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "2.0.0"
 # OBS calls script_update on every keystroke in a settings field, so the bot
 # waits this long before starting; a further change during the wait restarts
 # the countdown instead of launching a bot per keystroke.
